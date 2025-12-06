@@ -1,0 +1,463 @@
+/*
+ * +---------------------------------------------------------------------------+
+ * |  atlas - Terminal based ML experiment tracker                             |
+ * |                                                                           |
+ * |  A local ML tracker with a fast C based TUI.                              |
+ * |  Everything runs in your terminal with zero network dependency.           |
+ * |                                                                           |
+ * |  Repository: https://github.com/Sureshmohan19/atlas-ml                    |
+ * +---------------------------------------------------------------------------+
+ */
+
+#include "Panel.h"
+#include "Terminal.h"
+
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ncurses.h>
+
+#define INITIAL_CAPACITY 16
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define CLAMP(x, min, max) (MIN(MAX(x, min), max))
+
+// --- Lifecycle Functions ---
+
+Panel* Panel_new(int x, int y, int w, int h, const char* header) {
+    Panel* this = (Panel*)calloc(1, sizeof(Panel));
+    if (!this) { return NULL; }
+    
+    this->x = x;
+    this->y = y;
+    this->w = w;
+    this->h = h;
+    
+    if (header) {
+        this->header = strdup(header);
+    } else {
+        this->header = NULL;
+    }
+    
+    this->items = (PanelItem*)malloc(INITIAL_CAPACITY * sizeof(PanelItem));
+    if (!this->items) {
+        free(this->header);
+        free(this);
+        return NULL;
+    }
+    
+    this->item_count = 0;
+    this->item_capacity = INITIAL_CAPACITY;
+    this->selected = 0;
+    this->scroll_v = 0;
+    this->scroll_h = 0;
+    this->item_height = 1;
+    this->needs_redraw = true;
+    this->has_focus = false;
+    this->draw_right_separator = false;
+    this->event_handler = NULL;
+    this->draw_item = NULL;
+    this->cleanup_item = NULL;
+    this->user_data = NULL;
+    this->on_resize = NULL;
+    
+    return this;
+}
+
+void Panel_delete(Panel* this) {
+    if (!this) return;
+    free(this->header);
+    
+    for (size_t i = 0; i < this->item_count; i++) {
+        if (this->cleanup_item && this->items[i].data) {
+            this->cleanup_item(this->items[i].data);
+        }
+        free(this->items[i].text);
+    }
+    free(this->items);
+    free(this);
+}
+
+// --- Configuration & Callbacks ---
+
+void Panel_setResizeCallback(Panel* this, Panel_OnResize callback) {
+    if (this) { this->on_resize = callback; }
+}
+
+void Panel_setEventHandler(Panel* this, Panel_EventHandler handler) {
+    if (this) { this->event_handler = handler; }
+}
+
+void Panel_setDrawItem(Panel* this, Panel_DrawItem draw_item) {
+    if (this) { this->draw_item = draw_item; }
+}
+
+void Panel_setUserData(Panel* this, void* user_data) {
+    if (this) { this->user_data = user_data; }
+}
+
+void* Panel_getUserData(Panel* this) {
+    return this ? this->user_data : NULL;
+}
+
+void Panel_setHeader(Panel* this, const char* header) {
+    if (!this) { return; }
+    free(this->header);
+    this->header = header ? strdup(header) : NULL;
+    this->needs_redraw = true;
+}
+
+void Panel_setCleanupCallback(Panel* this, Panel_ItemCleanup callback) {
+    if (this) this->cleanup_item = callback;
+}
+
+void Panel_setItemHeight(Panel* this, int h) {
+    if (this && h > 0) {
+        this->item_height = h;
+        this->needs_redraw = true;
+    }
+}
+
+void Panel_setNeedsRedraw(Panel* this) {
+    if (this) { this->needs_redraw = true; }
+}
+
+void Panel_setFocus(Panel* this, bool focus) {
+    if (this) {
+        this->has_focus = focus;
+        this->needs_redraw = true;
+    }
+}
+
+void Panel_setDrawRightSeparator(Panel* this, bool draw) {
+    if (this) {
+        this->draw_right_separator = draw;
+        this->needs_redraw = true;
+    }
+}
+
+// --- Geometry & Layout ---
+
+void Panel_move(Panel* this, int x, int y) {
+    if (!this) { return; }
+    this->x = x;
+    this->y = y;
+    this->needs_redraw = true;
+}
+
+void Panel_resize(Panel* this, int w, int h) {
+    if (!this) { return; }
+    
+    // Only trigger if dimensions actually changed
+    if (this->w != w || this->h != h) {
+        this->w = w;
+        this->h = h;
+        
+        // Trigger the callback if set
+        if (this->on_resize) {
+            this->on_resize(this, w, h);
+        }
+        
+        this->needs_redraw = true;
+    }
+}
+
+// --- Item Management ---
+
+int Panel_addItem(Panel* this, const char* text, void* data) {
+    if (!this || !text) { return -1; }
+    if (this->item_count >= this->item_capacity) {
+        size_t new_capacity = this->item_capacity * 2;
+        PanelItem* new_items = (PanelItem*)realloc(this->items, 
+                                                    new_capacity * sizeof(PanelItem));
+        if (!new_items) { return -1; }
+        this->items = new_items;
+        this->item_capacity = new_capacity;
+    }
+
+    int index = this->item_count;
+    this->items[index].text = strdup(text);
+    this->items[index].data = data;
+    this->item_count++;
+    this->needs_redraw = true;
+    
+    return index;
+}
+
+void Panel_insertItem(Panel* this, int index, const char* text, void* data) {
+    if (!this || !text || index < 0) { return; }
+    if (index >= (int)this->item_count) {
+        Panel_addItem(this, text, data);
+        return;
+    }
+    
+    if (this->item_count >= this->item_capacity) {
+        size_t new_capacity = this->item_capacity * 2;
+        PanelItem* new_items = (PanelItem*)realloc(this->items, 
+                                                    new_capacity * sizeof(PanelItem));
+        if (!new_items) { return; }
+        this->items = new_items;
+        this->item_capacity = new_capacity;
+    }
+    
+    memmove(&this->items[index + 1], &this->items[index], 
+            (this->item_count - index) * sizeof(PanelItem));
+    
+    this->items[index].text = strdup(text);
+    this->items[index].data = data;
+    this->item_count++;
+    this->needs_redraw = true;
+}
+
+bool Panel_removeItem(Panel* this, int index) {
+    if (!this || index < 0 || index >= (int)this->item_count) { return false; }
+    free(this->items[index].text);
+    memmove(&this->items[index], &this->items[index + 1], 
+            (this->item_count - index - 1) * sizeof(PanelItem));
+    this->item_count--;
+
+    if (this->selected >= (int)this->item_count && this->item_count > 0) {
+        this->selected = this->item_count - 1;
+    }
+    
+    this->needs_redraw = true;
+    return true;
+}
+
+void Panel_clear(Panel* this) {
+    if (!this) return;    
+    for (size_t i = 0; i < this->item_count; i++) {
+        if (this->cleanup_item && this->items[i].data) {
+            this->cleanup_item(this->items[i].data);
+        }
+        free(this->items[i].text);
+    }
+    
+    this->item_count = 0;
+    this->selected = 0;
+    this->scroll_v = 0;
+    this->scroll_h = 0;
+    this->needs_redraw = true;
+}
+
+// --- Accessors ---
+
+int Panel_getItemCount(const Panel* this) {
+    return this ? (int)this->item_count : 0;
+}
+
+PanelItem* Panel_getItem(Panel* this, int index) {
+    if (!this || index < 0 || index >= (int)this->item_count) { return NULL; }
+    return &this->items[index];
+}
+
+PanelItem* Panel_getSelected(Panel* this) {
+    if (!this || this->item_count == 0) { return NULL; }
+    return &this->items[this->selected];
+}
+
+int Panel_getSelectedIndex(const Panel* this) {
+    if (!this || this->item_count == 0) { return -1; }
+    return this->selected;
+}
+
+void Panel_setSelected(Panel* this, int index) {
+    if (!this) { return; }
+    int size = (int)this->item_count;
+    if (size == 0) {
+        this->selected = 0;
+        return;
+    }
+
+    this->selected = CLAMP(index, 0, size - 1);
+    this->needs_redraw = true;
+}
+
+// --- Rendering Logic ---
+
+static void drawDefaultItem(Panel* this, int index, int y, int x, int w, bool selected) {
+    PanelItem* item = &this->items[index];
+    
+    if (selected) {
+        attron(Terminal_colors[this->has_focus ? TEXT_SELECTED : TEXT_DIM]);
+    } else {
+        attron(Terminal_colors[TEXT_NORMAL]);
+    }
+    
+    mvhline(y, x, ' ', w);
+    int text_len = strlen(item->text);
+    if (this->scroll_h < text_len) {
+        int display_len = MIN(text_len - this->scroll_h, w);
+        mvprintw(y, x, "%.*s", display_len, item->text + this->scroll_h);
+    }
+    
+    if (selected) {
+        attroff(Terminal_colors[this->has_focus ? TEXT_SELECTED : TEXT_DIM]);
+    } else {
+        attroff(Terminal_colors[TEXT_NORMAL]);
+    }
+}
+
+void Panel_draw(Panel* this, bool force_redraw) {
+    if (!this) return;
+    if (!this->needs_redraw && !force_redraw) return;
+
+    int y_pos = this->y;
+    int available_height = this->h;
+    
+    // 1. Draw Header
+    if (this->header) {
+        int header_color = this->has_focus ? Terminal_colors[PANEL_HEADER] : Terminal_colors[PANEL_HEADER_DIM];        
+        attron(header_color);
+        mvhline(y_pos, this->x, ' ', this->w); 
+
+        if (strlen(this->header) > (size_t)(this->w - 2)) {
+            mvprintw(y_pos, this->x + 1, "%.*s...", this->w - 5, this->header);
+        } else {
+            mvprintw(y_pos, this->x + 1, "%s", this->header);
+        }
+
+        // Add vertical separator on the right if needed
+        if (this->draw_right_separator) {
+            attroff(header_color);
+            attron(Terminal_colors[PANEL_BORDER]);
+            mvaddch(y_pos, this->x + this->w - 1, ACS_VLINE);
+            attroff(Terminal_colors[PANEL_BORDER]);
+            attron(header_color);
+        }
+
+        attroff(header_color);
+        y_pos++;
+        available_height--;
+    }
+    
+    // 2. Add blank line after header (visual padding)
+    mvhline(y_pos, this->x, ' ', this->w);
+    if (this->draw_right_separator) {
+        attron(Terminal_colors[PANEL_BORDER]);
+        mvaddch(y_pos, this->x + this->w - 1, ACS_VLINE);
+        attroff(Terminal_colors[PANEL_BORDER]);
+    }
+    y_pos++;
+    available_height--;
+
+    // 3. Determine Viewport (Scroll Calculation)
+    int size = (int)this->item_count;
+    int visible_items = available_height / this->item_height;
+    if (visible_items < 1) visible_items = 1;
+
+    if (this->selected < this->scroll_v) {
+        this->scroll_v = this->selected;
+    } else if (this->selected >= this->scroll_v + visible_items) {
+        this->scroll_v = this->selected - visible_items + 1;
+    }
+    this->scroll_v = CLAMP(this->scroll_v, 0, MAX(0, size - visible_items));
+
+    // 4. Draw Visible Items
+    int first = this->scroll_v;
+    int last = MIN(first + visible_items, size);
+    int content_width = this->draw_right_separator ? this->w - 1 : this->w - 2;
+
+    for (int i = first; i < last; i++) {
+        int relative_index = i - first;
+        int item_y = y_pos + (relative_index * this->item_height);
+        bool is_selected = (i == this->selected);
+
+        if (this->draw_item) {
+            // Use custom draw callback if provided
+            this->draw_item(this, i, item_y, this->x, content_width, is_selected);
+        } else {
+            drawDefaultItem(this, i, item_y, this->x, content_width, is_selected);
+        }
+
+        if (this->draw_right_separator) {
+            for (int row = 0; row < this->item_height; row++) {
+                attron(Terminal_colors[PANEL_BORDER]);
+                mvaddch(item_y + row, this->x + this->w - 1, ACS_VLINE);
+                attroff(Terminal_colors[PANEL_BORDER]);
+            }
+        }
+    }
+
+    // 5. Fill Remaining Space (Empty Area)
+    int drawn_height = (last - first) * this->item_height;
+    for (int y = drawn_height; y < available_height; y++) {
+        int line_width = this->draw_right_separator ? this->w - 1 : this->w - 2;
+        mvhline(y_pos + y, this->x, ' ', line_width);
+
+        if (this->draw_right_separator) {
+            attron(Terminal_colors[PANEL_BORDER]);
+            mvaddch(y_pos + y, this->x + this->w - 1, ACS_VLINE);
+            attroff(Terminal_colors[PANEL_BORDER]);
+        }
+    }
+
+    // 6. Draw Scrollbar (if content exceeds view)
+    if (size > available_height) {
+        int scrollbar_pos = (this->scroll_v * (available_height - 1)) / MAX(1, size - 1);
+        int scrollbar_y = y_pos + scrollbar_pos;
+
+        attron(Terminal_colors[PANEL_BORDER]);
+        int scrollbar_x = this->draw_right_separator ? this->w - 2 : this->w - 2;
+        mvaddch(scrollbar_y, this->x + scrollbar_x, ACS_CKBOARD);
+        attroff(Terminal_colors[PANEL_BORDER]);
+    }
+
+    this->needs_redraw = false;
+}
+
+// --- Input Handling ---
+
+bool Panel_onKey(Panel* this, int key) {
+    if (!this) { return false; }
+
+    // 1. Custom Event Handler (e.g., MetricsPanel)
+    if (this->event_handler) {
+        HandlerResult result = this->event_handler(this, key);
+        if (result & HANDLED) {
+            return true;
+        }
+    }
+    
+    // 2. Default List Navigation
+    int size = (int)this->item_count;
+    if (size == 0) { return false; }
+    int old_selected = this->selected;
+    int old_scroll = this->scroll_v;
+    int available_height = this->h - (this->header ? 2 : 0); // Minus header and border
+    
+    switch (key) {
+        case KEY_MOUSE:
+            return false;  // Explicitly ignore mouse events
+        case KEY_UP:
+            this->selected--;
+            break;
+        case KEY_DOWN:
+            this->selected++;
+            break;
+        case KEY_PPAGE:
+            this->selected -= available_height;
+            this->scroll_v -= available_height;
+            break;
+        case KEY_NPAGE: 
+            this->selected += available_height;
+            this->scroll_v += available_height;
+            break;
+        case KEY_HOME:
+            this->selected = 0;
+            break;
+        case KEY_END:
+            this->selected = size - 1;
+            break;
+    }
+    
+    this->selected = CLAMP(this->selected, 0, size - 1);
+    this->scroll_v = CLAMP(this->scroll_v, 0, MAX(0, size - available_height));
+    if (this->selected != old_selected || this->scroll_v != old_scroll) {
+        this->needs_redraw = true;
+    }
+    
+    // Returns true if we did something (UP/DOWN etc), false otherwise
+    return (key == KEY_UP || key == KEY_DOWN || key == KEY_PPAGE || 
+            key == KEY_NPAGE || key == KEY_HOME || key == KEY_END);
+}
