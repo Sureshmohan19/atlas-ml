@@ -18,18 +18,20 @@ from shutil import rmtree
 from setuptools import find_packages, setup, Command
 from setuptools.command.build_py import build_py
 
-# Configuration
-PACKAGE_NAME = 'atlas_ml'
-REQUIRES_PYTHON = '>=3.10.0'
-C_SOURCE_DIR = "tui"
+# Force metadata version 2.1 for compatibility with older twine
+os.environ['SETUPTOOLS_USE_DISTUTILS'] = 'stdlib'
 
-# Python Version Check
+# --- Configuration ---
+PACKAGE_NAME = 'atlas_ml'        
+REQUIRES_PYTHON = '>=3.10.0'
+C_SOURCE_DIR = "tui"             
+
+# --- Python Version Check ---
 CURRENT_PYTHON = sys.version_info[:2]
 REQUIRED_PYTHON_TUPLE = (3, 10)
 
 if CURRENT_PYTHON < REQUIRED_PYTHON_TUPLE:
     sys.stderr.write("""
-
 ==========================
 Unsupported Python version
 ==========================
@@ -38,14 +40,26 @@ You are currently using Python {}.{}.
 """.format(*(REQUIRED_PYTHON_TUPLE + CURRENT_PYTHON)))
     sys.exit(1)
 
-# Load Metadata
+# --- Load Metadata ---
 here = os.path.abspath(os.path.dirname(__file__))
 about = {}
 
+# IMPORTANT: Adjusted path for 'src' layout
 version_path = os.path.join(here, "src", PACKAGE_NAME, "version.py")
+
+if not os.path.exists(version_path):
+    print(f"CRITICAL ERROR: version.py not found at: {version_path}")
+    sys.exit(1)
+
 with open(version_path, "r", encoding="utf-8") as f:
     exec(f.read(), about)
 
+# Verify metadata loaded correctly
+if '__version__' not in about or '__title__' not in about:
+    print("CRITICAL ERROR: version.py does not contain __version__ or __title__")
+    sys.exit(1)
+
+# Load README
 try:
     with open(os.path.join(here, 'README.md'), encoding='utf-8') as f:
         long_description = f.read()
@@ -53,7 +67,7 @@ except FileNotFoundError:
     long_description = about['__description__']
 
 
-# Custom Build Command
+# --- Custom Build Command (Compiles C) ---
 class BuildTUI(build_py):
     """
     Custom build command that compiles the C source using settings from Makefile.
@@ -73,30 +87,21 @@ class BuildTUI(build_py):
         c_files = glob.glob(os.path.join(source_dir, "*.c"))
         if not c_files:
             print(f"Error: No .c files found in {source_dir}")
-            print(f"Ensure your C code is in the '{C_SOURCE_DIR}' folder.")
             sys.exit(1)
 
         # Check for Dependencies (pkg-config)
-        # We check for ncursesw and libcjson
         self._check_dependency("ncursesw")
         self._check_dependency("libcjson")
 
         # Construct GCC Command
-        # Makefile: CFLAGS = -Wall -Wextra -O2 -Isrc -D_POSIX_C_SOURCE=200809L
-        # Makefile: LDFLAGS = -lncursesw -lcjson -lm
         cmd = [
             "gcc",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            f"-I{source_dir}",           # Equivalent to -Isrc
-            "-D_POSIX_C_SOURCE=200809L", # Required for POSIX time/threading
+            "-O2", "-Wall", "-Wextra",
+            f"-I{source_dir}",
+            "-D_POSIX_C_SOURCE=200809L",
             *c_files,
             "-o", binary_path,
-            "-lncursesw",                # Wide-char ncurses
-            "-lcjson",                   # cJSON library
-            "-lm",                       # Math
-            "-lpthread"                  # Threads (Standard precaution)
+            "-lncursesw", "-lcjson", "-lm", "-lpthread"
         ]
 
         print(f"Compiling: {' '.join(cmd)}")
@@ -107,22 +112,18 @@ class BuildTUI(build_py):
             os.chmod(binary_path, 0o755)
         except subprocess.CalledProcessError:
             print("\n Compilation Failed.")
-            print(" Please ensure you have 'gcc', 'libncursesw5-dev', and 'libcjson-dev' installed.")
             sys.exit(1)
 
-        # 5. Proceed with standard Python build
         super().run()
 
     def _check_dependency(self, pkg_name):
-        """Helper to run pkg-config checks"""
         try:
             subprocess.check_call(["pkg-config", "--exists", pkg_name])
         except (subprocess.CalledProcessError, FileNotFoundError):
             print(f" Warning: '{pkg_name}' not found via pkg-config.")
-            print(f" Compilation might fail if libraries are missing.")
 
 
-# Upload Command
+# --- Upload Command ---
 class UploadCommand(Command):
     """Support setup.py publish."""
     description = 'Build and publish the package.'
@@ -148,13 +149,10 @@ class UploadCommand(Command):
         self.status('Uploading the package to PyPI via Twine…')
         os.system('twine upload dist/*')
 
-        self.status('Pushing git tags…')
-        os.system('git tag v{0}'.format(about['__version__']))
-        os.system('git push --tags')
         sys.exit()
 
 
-# Main Setup
+# --- Main Setup ---
 setup(
     name=about['__title__'],
     version=about['__version__'],
@@ -168,9 +166,11 @@ setup(
     
     python_requires=REQUIRES_PYTHON,
     
+    # Correctly map src directory
     package_dir={"": "src"},
     packages=find_packages(where="src"),
     
+    # Include the binary we just compiled
     package_data={
         PACKAGE_NAME: ["atlas_tui"]
     },
@@ -181,7 +181,7 @@ setup(
     
     entry_points={
         'console_scripts': [
-            'atlas=atlas_ml.main:main',
+            f'atlas={PACKAGE_NAME}.main:main',
         ],
     },
     
@@ -196,6 +196,6 @@ setup(
         'Programming Language :: Python :: 3.10',
         'Programming Language :: C',
         'Operating System :: POSIX :: Linux',
-        'Topic :: Machine Learning Visualization',
+        'Topic :: Scientific/Engineering :: Artificial Intelligence',
     ],
 )
